@@ -51,6 +51,11 @@ jobs:
       - name: Run test_pip
         run: python tests/tests.py --test_pip
       - name: Install pytest
-        run: pip install pytest pytest-isort pytest-flakes
-      - name: Run pytest
-        run: pytest -v
+        run: pip install pytest pytest-cov pytest-isort pytest-flakes
+      - name: Run pytest with coverage
+        # fails below fail_under in setup.cfg [coverage:report]
+        run: pytest -v --cov --cov-report=term-missing
+      - name: Coverage summary
+        if: always()
+        shell: bash
+        run: coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY" || true
