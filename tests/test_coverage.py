@@ -13,6 +13,7 @@ import runpy
 import sys
 
 import example_paths as paths
+import lxml.etree  # pylint: disable=import-error
 import pytest
 from test_regression import run_cli
 
@@ -60,19 +61,23 @@ def example(folder, name):
 
 GOOD, BAD = paths.GOOD_EXAMPLES_DIR, paths.BAD_EXAMPLES_DIR
 
-# schema -> (kwargs for a valid document, kwargs for a schema-invalid document)
+# schema -> (kwargs for a valid document, kwargs for a schema-invalid document,
+#            a substring of the invalid document's first error message)
 SCHEMA_CASES = {
     "BES.xsd": (
         {"path": paths.GOOD_BES},
         {"path": paths.BAD_BES},
+        "Missing child element(s)",
     ),
     "BESOJO.xsd": (
         {"path": paths.GOOD_OJO},
         {"xml": "<BES><Bogus/></BES>", "filename": "bad.ojo"},
+        "Element 'Bogus'",
     ),
     "BESAPI.xsd": (
         {"xml": "<BESAPI/>"},
         {"xml": "<BESAPI><Bogus/></BESAPI>"},
+        "Element 'Bogus'",
     ),
     "BESDomain.xsd": (
         {
@@ -80,22 +85,27 @@ SCHEMA_CASES = {
             "filename": "good.BESDomain",
         },
         {"xml": "<Domains/>", "filename": "bad.BESDomain"},
+        "Expected is ( Domain )",
     ),
     "Site.xsd": (
         example(GOOD, "site.xml"),
         example(BAD, "site_two_relevance.xml"),
+        "Element 'Relevance'",
     ),
     "SiteConfig.xsd": (
         example(GOOD, "siteConfig.xml"),
         example(BAD, "siteConfig_out_of_order.xml"),
+        "Element 'BesFileDir'",
     ),
     "Digest.xsd": (
         example(GOOD, "digest.xml"),
         example(BAD, "digest_out_of_order.xml"),
+        "Element 'Relevance'",
     ),
     "SoftwareIdentityCatalog.xsd": (
         example(GOOD, "SoftwareIdentityCatalog.xml"),
         example(BAD, "SoftwareIdentityCatalog_bad_size.xml"),
+        "The value '12a'",
     ),
 }
 
@@ -118,11 +128,14 @@ def test_bundled_schema_accepts_a_valid_document(schema):
 @pytest.mark.parametrize("schema", sorted(SCHEMA_CASES))
 def test_bundled_schema_rejects_an_invalid_document(schema):
     """Each bundled schema is picked for, and fails, an invalid document."""
-    result = validate_bes_xml.validate_bes(**SCHEMA_CASES[schema][1])
+    _good, bad, message = SCHEMA_CASES[schema]
+    result = validate_bes_xml.validate_bes(**bad)
     assert result.status is Status.INVALID
     assert result.errors
     assert all(isinstance(line, int) for line, _message in result.errors)
+    assert message in result.errors[0][1]
     assert schema_name(result) == schema
+    assert result.inferred_schema == schema
 
 
 def test_besdomain_root_without_file_name_has_no_schema():
@@ -167,6 +180,24 @@ def test_bom_and_crlf_are_valid_from_every_source(make_kwargs, bom_crlf_good, tm
     result = validate_bes_xml.validate_bes(**make_kwargs(bom_crlf_good, path))
     assert result.status is Status.VALID
     assert schema_name(result) == "BES.xsd"
+
+
+@pytest.mark.parametrize(
+    "make_source", [lambda text: text, io.StringIO], ids=["str", "string-io"]
+)
+def test_text_source_strips_every_leading_bom(make_source):
+    """
+    Text sources drop all leading BOMs before parsing.
+
+    lxml alone accepts one re-encoded BOM but rejects a second, so this pins the
+    lstrip in _parse_text(), not lxml's own BOM handling.
+    """
+    text = "\ufeff\ufeff<BESAPI/>"
+    with pytest.raises(lxml.etree.XMLSyntaxError):
+        lxml.etree.fromstring(text.encode("utf-8"))
+    result = validate_bes_xml.validate_bes(xml=make_source(text))
+    assert result.status is Status.VALID
+    assert schema_name(result) == "BESAPI.xsd"
 
 
 def test_validate_xml_bom_and_crlf_file(bom_crlf_good, tmp_path, capsys):
@@ -317,6 +348,28 @@ def test_file_walk_with_xml_extension(walk_tree, capsys):
     assert capsys.readouterr().out.splitlines()[-1] == "1 errors found in 1 xml files"
 
 
+def test_file_walk_extensions_argument_is_case_sensitive(walk_tree, capsys):
+    """
+    Only file names are lowercased, so an upper-case extension matches nothing.
+
+    Pins today's behavior; see the PR for issue #28.
+    """
+    assert vbx.validate_all_files(str(walk_tree), (".XML", ".BES")) == 0
+    assert capsys.readouterr().out == "0 errors found in 0 xml files\n"
+
+
+def test_file_walk_git_skip_is_case_sensitive(tmp_path, capsys):
+    """
+    Only a folder named exactly .git is skipped; .GIT is scanned.
+
+    Pins today's behavior; see the PR for issue #28.
+    """
+    (tmp_path / ".GIT").mkdir()
+    write_bytes(tmp_path / ".GIT" / "inside.bes", b"<BES>")
+    assert vbx.validate_all_files(str(tmp_path)) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == "1 errors found in 1 xml files"
+
+
 def test_file_walk_accepts_a_pathlib_folder(walk_tree, capsys):
     """The folder may be a pathlib.Path."""
     assert vbx.validate_all_files(walk_tree) == 2
@@ -419,4 +472,5 @@ def test_import_falls_back_to_plain_lxml_import(monkeypatch):
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     assert module.lxml.__name__ == "lxml"
-    assert module.validate_bes(path=paths.GOOD_BES).status == "valid"
+    # the copy has its own Status class, so compare with that, not Status.VALID
+    assert module.validate_bes(path=paths.GOOD_BES).status is module.Status.VALID
